@@ -37,7 +37,7 @@ p{margin:0}.c{text-align:center}
 .mesa strong{font-weight:800;font-size:19px;overflow-wrap:anywhere}
 .mesa input{width:100%;height:44px;border:0;border-radius:8px;background:var(--paper);text-align:center;font-size:16px;padding:0 6px}
 .mesa button{background:var(--ink);color:var(--paper);border-radius:8px;font-weight:600;padding:4px 8px}
-.solo{display:grid;gap:10px;text-align:center;border-top:2px solid #ffffff40;padding-top:20px;margin-top:8px}.solo h2{font-size:22px}.solo p{font-size:14px}
+.solo{display:grid;gap:10px;text-align:center;border-top:2px solid #ffffff40;padding-top:20px;margin-top:8px}.solo[open]>*{margin-bottom:10px}.solo summary{min-height:44px;padding:10px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}#red{font-size:13px;opacity:.85}.solo p{font-size:14px}
 /* marcador */
 .marca{display:grid;grid-template-columns:1fr 1fr;gap:10px;color:var(--ink)}
 .marca div{background:var(--c);border-radius:12px;padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -75,7 +75,7 @@ p{margin:0}.c{text-align:center}
 <main id="app"><p class="c">Conectando…</p></main>
 <div id="err" role="alert" hidden></div>
 <script src="mqtt.min.js"></script>
-<script src="red.js"></script>
-<script src="preguntas.js"></script>
-<script src="juego.js"></script>
+<script src="red.js?v=2"></script>
+<script src="preguntas.js?v=2"></script>
+<script src="juego.js?v=2"></script>
 </body></html>

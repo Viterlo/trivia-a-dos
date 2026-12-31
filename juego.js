@@ -24,7 +24,11 @@ let numero = '', temaFin = 0, visto = '', borrador = lee('nombre') || '', confir
 /* En solitario la partida vive solo en este móvil: no se lee ni se escribe nada compartido.
    'real' guarda lo último recibido de la partida a dos, para volver a ella al salir. */
 let solo = false, botId = '', botEn = 0; const real = { S: null, seats: [null, null], ans: [null, null] };
-const vuelca = () => { if (!solo) ({ S, seats, ans } = real); };
+const vuelca = () => {
+  // Si empieza la partida a dos mientras alguien sentado estaba practicando, entra en ella
+  if (solo && real.S?.game && real.S.game !== solo && real.seats.some(s => s?.dev === DEV)) solo = false;
+  if (!solo) ({ S, seats, ans } = real);
+};
 
 /* ---------- sonido ---------- */
 let ac, mudo = lee('mudo') === '1';
@@ -129,7 +133,7 @@ function marcaFin(o) {
 /* ---------- en solitario ---------- */
 const practica = set => {
   if (ocupado) return;
-  solo = true; ans = [null, null]; seats = [{ name: (real.seats.find(s => s?.dev === DEV)?.name || borrador).trim().slice(0, 16) || 'Tú' }, { name: 'Máquina' }];
+  solo = real.S?.game || '-'; ans = [null, null]; seats = [{ name: (real.seats.find(s => s?.dev === DEV)?.name || borrador).trim().slice(0, 16) || 'Tú' }, { name: 'Máquina' }];
   return empieza(set);
 };
 const saltaRonda = una(async () => {
@@ -169,12 +173,12 @@ function sala(yo) {
   const atril = i => { const s = seats[i], hay = s?.name;
     return `<div class="atril ${hay ? '' : 'vacio'}" ${col(i)}><div class="busto"></div><div class="mesa">${hay ? `<strong>${nom(i)}</strong>` : ''}${
       yo === i ? '<span>Eres tú</span>' : yo >= 0 ? (hay ? '<span>En su sitio</span>' : '<span>Falta por llegar</span>')
-      : hay ? `<button data-a="sienta" data-v="${i}">Soy yo</button>`
+      : hay ? `<button data-a="sienta" data-v="${i}">Soy ${nom(i)}</button>`
       : `<input id="nombre${i}" class="nombre" maxlength="16" placeholder="Tu nombre" aria-label="Tu nombre" autocomplete="off" value="${esc(borrador)}"><button data-a="sienta" data-v="${i}">Sentarme</button>`}</div></div>`; };
   const abajo = yo < 0 ? '<p class="c">Escribe tu nombre y siéntate en un atril libre. No hace falta ninguna cuenta.</p>'
-    : !llenos ? '<button class="main" data-a="invita">Enviar enlace a la otra persona</button><p class="c">Cuando se siente la otra persona podréis empezar.</p><button class="link" data-a="levanta">Levantarme del atril</button>'
-    : S?.game ? '' : `<button class="main" data-a="empieza" data-v="uno">Empezar partida</button><button class="sec" data-a="empieza" data-v="prueba">Prueba rápida, 3 minutos</button><p class="c">Tres rondas: el tablero, «¿Quién se acerca más?» y la final. Contestáis los dos a la vez. Si en el tablero acertáis los dos, puntuáis los dos y elige quien haya sido más rápido.</p><button class="link" data-a="levanta">Levantarme del atril</button>`;
-  return `<section class="set"><h1>Trivia a dos</h1><div class="atriles">${atril(0)}${atril(1)}</div></section>${abajo}<section class="solo"><h2>Jugar en solitario</h2><p>Contra la máquina, sin que cuente para la partida a dos.</p><button class="sec" data-a="practica" data-v="prueba">Práctica corta</button><button class="sec" data-a="practica" data-v="uno">Partida completa</button><p>La completa enseña las preguntas buenas, las mismas que os saldrán a dos.</p></section>`;
+    : !llenos ? '<button class="main" data-a="invita">Enviar enlace a la otra persona</button><p class="c">Esperando a que la otra persona abra el enlace y se siente en el otro atril. Entonces os saldrá a los dos el botón de empezar.</p><button class="link" data-a="levanta">Levantarme del atril</button>'
+    : S?.game ? '' : `<button class="main" data-a="empieza" data-v="uno">Empezar la partida a dos</button><button class="sec" data-a="empieza" data-v="prueba">Prueba rápida a dos, 3 minutos</button><p class="c">Con que pulse uno de los dos, empieza en los dos móviles con las mismas preguntas. Tres rondas: el tablero, «¿Quién se acerca más?» y la final. Contestáis los dos a la vez. Si en el tablero acertáis los dos, puntuáis los dos y elige quien haya sido más rápido.</p><button class="link" data-a="levanta">Levantarme del atril</button>`;
+  return `<section class="set"><h1>Trivia a dos</h1><div class="atriles">${atril(0)}${atril(1)}</div></section>${abajo}<p class="c" id="red"></p>${yo >= 0 ? '' : `<details class="solo"><summary>Practicar yo solo, sin la otra persona</summary><p>Contra la máquina. No es la partida a dos.</p><button class="sec" data-a="practica" data-v="prueba">Práctica corta</button><button class="sec" data-a="practica" data-v="uno">Partida completa</button><p>La completa enseña las preguntas buenas, las mismas que os saldrán a dos.</p></details>`}`;
 }
 function tablero(hist, turno, yo) {
   const idas = new Set(hist.map(r => r.cell)), mia = turno === yo;

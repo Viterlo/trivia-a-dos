@@ -1,6 +1,5 @@
 /* Conexión entre los dos móviles sin cuentas ni servidor propio.
-   Cada sala es una clave al azar que va en el enlace (#clave). Los datos pasan cifrados con esa clave por
-   servidores MQTT públicos y gratuitos, que solo ven texto cifrado. Se usan varios a la vez por si uno falla.
+   Los datos pasan por servidores MQTT públicos y gratuitos. Se usan varios a la vez por si uno falla.
    Ofrece la misma interfaz que usa juego.js: window.claude.use('db') con doc() y collection(). */
 {
 const SERVIDORES = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
@@ -9,14 +8,11 @@ const b64 = u => btoa(String.fromCharCode(...u)).replace(/\+/g, '-').replace(/\/
 const deb64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const lee = k => { try { return localStorage.getItem(k); } catch { return null; } };
 const guarda = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-const vale = k => /^[\w-]{22}$/.test(k || '');
 
-let clave = location.hash.slice(1);
-if (!vale(clave)) clave = lee('trivia-sala');
-if (!vale(clave)) clave = b64(crypto.getRandomValues(new Uint8Array(16)));
-guarda('trivia-sala', clave);
-history.replaceState(null, '', '#' + clave);
-addEventListener('hashchange', () => location.reload());
+// Una sola sala para todo el mundo que abra la web: así el enlace es siempre el mismo y no hay salas que confundir.
+// Como la clave está a la vista en este archivo, el cifrado solo evita que los servidores lean los datos a simple vista.
+const clave = 'Hq3vT8mZr1KxW6yBd0LsNA';
+if (location.hash) history.replaceState(null, '', location.pathname);
 
 const yo = b64(crypto.getRandomValues(new Uint8Array(6)));
 let docs = {}; try { docs = JSON.parse(lee('trivia-datos-' + clave)) || {}; } catch {}
@@ -67,6 +63,8 @@ const db = {
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden) clientes.forEach(c => { if (!c.connected) c.reconnect(); }); });
 
+setInterval(() => { const e = document.querySelector('#red'); if (e) { const n = clientes.filter(c => c.connected).length, t = n ? 'Conectado (' + n + ' de ' + SERVIDORES.length + ' servidores)' : 'Sin conexión, reintentando…'; if (e.textContent !== t) e.textContent = t; } }, 500);
+
 const hecho = (async () => {
   base = 'trivia-a-dos/' + b64(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode('sala' + clave)))).slice(0, 24) + '/';
   llave = await crypto.subtle.importKey('raw', deb64(clave), 'AES-GCM', false, ['encrypt', 'decrypt']);
@@ -75,7 +73,7 @@ const hecho = (async () => {
 window.claude = { use: async n => n === 'db' ? hecho : null };
 
 window.invitar = async boton => {
-  const url = location.href;
+  const url = location.origin + location.pathname;
   if (navigator.share) try { await navigator.share({ title: 'Trivia a dos', text: '¿Jugamos? Entra aquí y siéntate en tu atril:', url }); return; } catch (e) { if (e?.name === 'AbortError') return; }
   try { await navigator.clipboard.writeText(url); boton.textContent = 'Enlace copiado'; } catch { boton.textContent = 'Copia la dirección de arriba del navegador'; }
 };
