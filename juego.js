@@ -1,0 +1,273 @@
+/* Trivia a dos (versión web: red.js conecta los dos móviles). Datos compartidos (db):
+   seats/0 y seats/1    {name, dev}               quién juega en cada puesto
+   answers/0 y answers/1 {game, n, choice, ms}    la última respuesta de cada uno
+        choice: opción (0 es la correcta, -1 sin responder); en la ronda 2, el número o null; en la final, lista de 5 opciones
+   game/state           {game, set, fase, n, cell, turn, hist, extra}
+        fase: 'tab' (tablero), 'num' (quién se acerca más) o 'fin' (final). n cuenta todas las preguntas.
+   El resultado de cada pregunta no se guarda al momento: cada móvil lo calcula con las dos respuestas, y se suma
+   al estado al pasar a la siguiente. En el tablero avanza quien tiene el turno; en el resto, cualquiera de los dos
+   (los dos escribirían exactamente lo mismo). */
+{
+const SEGS = { tab: 25, num: 30, fin: 60 }, INTRO = { tab: 2600, num: 2600, fin: 4000 };
+const PTS_CERCA = 30, PTS_CLAVADO = 20, PTS_FINAL = 50, PTS_PLENO = 50, CUANTOS = 8;
+const $ = s => document.querySelector(s), app = $('#app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const mem = {};
+const guarda = (k, v) => { mem[k] = v; try { localStorage.setItem('trivia-' + k, v); } catch {} };
+const lee = k => { if (k in mem) return mem[k]; try { return localStorage.getItem('trivia-' + k); } catch { return null; } };
+const rid = () => Math.random().toString(36).slice(2, 10);
+let DEV = lee('dev'); if (!DEV) guarda('dev', DEV = rid());
+
+let db, S = null, seats = [null, null], ans = [null, null], listo = { s: 0, p: 0, a: 0 };
+let numero = '', temaFin = 0, visto = '', borrador = lee('nombre') || '', confirma = false, sonado = '', ocupado = false, ultimo = '';
+
+/* En solitario la partida vive solo en este móvil: no se lee ni se escribe nada compartido.
+   'real' guarda lo último recibido de la partida a dos, para volver a ella al salir. */
+let solo = false, botId = '', botEn = 0; const real = { S: null, seats: [null, null], ans: [null, null] };
+const vuelca = () => { if (!solo) ({ S, seats, ans } = real); };
+
+/* ---------- sonido ---------- */
+let ac, mudo = lee('mudo') === '1';
+const tono = (fs, d = .13) => {
+  if (mudo) return;
+  try {
+    ac ||= new (window.AudioContext || window.webkitAudioContext)(); ac.resume();
+    fs.forEach((f, i) => { const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime + i * d;
+      o.type = 'triangle'; o.frequency.value = f; g.gain.setValueAtTime(.18, t); g.gain.exponentialRampToValueAtTime(.001, t + d * 1.6);
+      o.connect(g).connect(ac.destination); o.start(t); o.stop(t + d * 1.7); });
+  } catch {}
+};
+const botonSon = () => $('#son').textContent = mudo ? 'Poner sonido' : 'Quitar sonido';
+$('#son').onclick = () => { mudo = !mudo; guarda('mudo', mudo ? '1' : '0'); botonSon(); }; botonSon();
+
+/* ---------- datos ---------- */
+const aviso = t => { $('#err').textContent = t; $('#err').hidden = !t; };
+async function escribe(ruta, datos) {
+  if (solo) { const [c, i] = ruta.split('/'); if (c === 'game') S = datos; else (c === 'seats' ? seats : ans)[i] = datos; return true; }
+  for (let i = 0; i < 2; i++) try { await db.doc(ruta).set(datos); aviso(''); return true; } catch (e) {
+    if (e?.code === 'unavailable' && !i) { await new Promise(r => setTimeout(r, 600 + Math.random() * 600)); continue; }
+    aviso(e?.code === 'invalid_argument' ? 'Tu cuenta puede ver el juego pero no jugar. Quien lo ha compartido tiene que invitarte como Editor.' : 'No se ha podido guardar. Comprueba la conexión y vuelve a intentarlo.');
+    return false;
+  }
+}
+
+/* ---------- reglas ---------- */
+const mio = () => solo ? 0 : seats.findIndex(s => s && s.dev === DEV);
+const cats = () => TABLEROS[S.set].cats;
+const seg = () => SEGS[S.fase];
+function azar(semilla) {
+  let h = 2166136261; for (const c of semilla) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
+  return n => { h = Math.imul(h ^ (h >>> 13), 1540483477) >>> 0; h = (h ^ (h >>> 15)) >>> 0; return h % n; };
+}
+const baraja = (l, az) => { l = [...l]; for (let i = l.length - 1; i > 0; i--) { const j = az(i + 1); [l[i], l[j]] = [l[j], l[i]]; } return l; };
+// Sorteos iguales en los dos móviles, porque salen del código de la partida
+const numeros = () => baraja(NUMEROS[S.set], azar(S.game + 'num')).slice(0, CUANTOS);
+const finales = () => { const az = azar(S.game + 'fin'); return baraja(FINAL[S.set], az).slice(0, 5).map(([t, qs]) => ({ tema: t, q: qs[az(qs.length)] })); };
+const preg = cell => { const [c, f] = cell.split('-').map(Number), cat = cats()[c]; return { cat: cat[0], pts: (f + 1) * 10, q: cat[1][f] }; };
+// Mismo orden de opciones en los dos móviles
+const orden = clave => baraja([0, 1, 2, 3], azar(S.game + clave));
+const resp = i => { const a = ans[i]; return S?.cell && a && a.game === S.game && a.n === S.n ? a : null; };
+function resultado() {
+  const a = [resp(0), resp(1)]; if (!a[0] || !a[1]) return null;
+  if (S.fase === 'num') {
+    const real = numeros()[+S.cell.slice(1)][1], d = a.map(x => x.choice === null ? Infinity : Math.abs(x.choice - real)), m = Math.min(...d);
+    return { real, v: a.map(x => x.choice), p: d.map(x => x === m && m < Infinity ? PTS_CERCA + (x ? 0 : PTS_CLAVADO) : 0) };
+  }
+  if (S.fase === 'fin') { const ok = a.map(x => x.choice.filter(c => c === 0).length);
+    return { ok, v: a.map(x => x.choice), p: ok.map(k => k * PTS_FINAL + (k === 5 ? PTS_PLENO : 0)) }; }
+  const ok = a.map(x => x.choice === 0);
+  const sig = ok[0] && ok[1] ? (a[0].ms === a[1].ms ? S.turn : a[0].ms < a[1].ms ? 0 : 1) : ok[0] ? 0 : ok[1] ? 1 : S.turn;
+  return { cell: S.cell, c0: a[0].choice, c1: a[1].choice, sig };
+}
+const puntos = h => [0, 1].map(i => h.reduce((t, r) => t + (r['c' + i] === 0 ? preg(r.cell).pts : 0), 0));
+const suma = r => { const h = puntos(S.fase === 'tab' && r ? [...S.hist, r] : S.hist); return h.map((x, i) => x + S.extra[i] + (S.fase !== 'tab' && r ? r.p[i] : 0)); };
+const total = () => cats().reduce((t, c) => t + c[1].length, 0);
+
+/* ---------- acciones ---------- */
+const una = f => async (...a) => { if (ocupado) return; ocupado = true; try { await f(...a); } finally { ocupado = false; pinta(true); } };
+const sienta = una(async i => {
+  const nombre = (seats[i]?.name || borrador).trim().slice(0, 16);
+  if (!nombre) { $('#nombre' + i)?.focus(); return; }
+  const otro = mio();
+  if (otro >= 0 && otro !== i) return;
+  await escribe('seats/' + i, { name: nombre, dev: DEV });
+});
+const levanta = una(async () => { const i = mio(); if (i >= 0) await escribe('seats/' + i, { name: '', dev: '' }); });
+const empieza = una(async set => { tono([523, 659, 784]); await escribe('game/state', { game: rid(), set, fase: 'tab', n: 0, cell: '', turn: Math.random() < .5 ? 0 : 1, hist: [], extra: [0, 0] }); });
+const termina = una(async () => { if (!confirma) { confirma = true; return; } confirma = false; if (solo) { solo = false; vuelca(); return; } await escribe('game/state', { game: '', set: '', fase: 'tab', n: 0, cell: '', turn: 0, hist: [], extra: [0, 0] }); });
+const elige = una(async cell => {
+  const r = resultado(), hist = r ? [...S.hist, r] : S.hist, turno = r ? r.sig : S.turn;
+  if (S.fase !== 'tab' || (S.cell && !r) || turno !== mio() || hist.some(x => x.cell === cell)) return;
+  await escribe('game/state', { ...S, n: S.n + 1, cell, turn: turno, hist });
+});
+const sigue = una(async n => {
+  const r = resultado(); if (!r || S.fase === 'fin' || +n !== S.n) return;
+  if (S.fase === 'tab') return void await escribe('game/state', { ...S, fase: 'num', n: S.n + 1, cell: 'n0', hist: [...S.hist, r] });
+  const k = +S.cell.slice(1) + 1, extra = S.extra.map((x, i) => x + r.p[i]), quedan = k < numeros().length;
+  await escribe('game/state', { ...S, fase: quedan ? 'num' : 'fin', n: S.n + 1, cell: quedan ? 'n' + k : 'f', extra });
+});
+const inicio = () => { const k = 't', v = (lee(k) || '').split('|'), id = S.game + S.n; if (v[0] === id) return +v[1]; const t = Date.now() + INTRO[S.fase]; numero = ''; temaFin = 0; guarda(k, id + '|' + t); return t; };
+const responde = una(async choice => {
+  const i = mio(); if (i < 0 || !S.cell || resp(i)) return;
+  if (choice !== -1 && choice !== null) tono([440]);
+  await escribe('answers/' + i, { game: S.game, n: S.n, choice, ms: Math.min(seg() * 1000, Math.max(0, Date.now() - inicio())) });
+});
+const pasa = una(async () => { const o = 1 - mio(); if (!resp(o)) await escribe('answers/' + o, { game: S.game, n: S.n, choice: vacia(), ms: seg() * 1000 }); });
+const vacia = () => S.fase === 'num' ? null : S.fase === 'fin' ? [-1, -1, -1, -1, -1] : -1;
+const leeNum = () => { const t = numero.replace(/[^0-9]/g, ''); return t ? Math.min(+t, 1e12) : null; };
+const manda = () => { const v = leeNum(); if (v === null) $('#numero')?.focus(); else responde(v); };
+// Respuestas de la final guardadas en este móvil hasta que se envían
+const misFin = () => { const v = (lee('f') || '').split('|'); return v[0] === S.game + S.n ? JSON.parse(v[1]) : [-1, -1, -1, -1, -1]; };
+const libre = (v, desde) => { for (let k = 1; k <= 5; k++) if (v[(desde + k) % 5] < 0) return (desde + k) % 5; return desde; };
+function marcaFin(o) {
+  const v = misFin(); if (resp(mio()) || v[temaFin] >= 0) return;
+  v[temaFin] = o; guarda('f', S.game + S.n + '|' + JSON.stringify(v));
+  if (v.every(x => x >= 0)) return responde(v);
+  tono([440]); temaFin = libre(v, temaFin); pinta();
+}
+
+/* ---------- en solitario ---------- */
+const practica = set => {
+  if (ocupado) return;
+  solo = true; ans = [null, null]; seats = [{ name: (real.seats.find(s => s?.dev === DEV)?.name || borrador).trim().slice(0, 16) || 'Tú' }, { name: 'Máquina' }];
+  return empieza(set);
+};
+const saltaRonda = una(async () => {
+  if (!solo || S.fase === 'fin') return;
+  const r = resultado(), tab = S.fase === 'tab';
+  await escribe('game/state', tab ? { ...S, fase: 'num', n: S.n + 1, cell: 'n0', hist: r ? [...S.hist, r] : S.hist }
+    : { ...S, fase: 'fin', n: S.n + 1, cell: 'f', extra: S.extra.map((x, i) => x + (r ? r.p[i] : 0)) });
+});
+function maquina() {
+  if (!solo || !S?.game || ocupado) return;
+  const r = resultado(), id = S.game + S.n, elegir = S.fase === 'tab' && (!S.cell || (r && visto === id)) && (r ? r.sig : S.turn) === 1;
+  const contestar = S.cell && !resp(1); if (!elegir && !contestar) return;
+  const clave = id + (contestar ? 'c' : 'e');
+  if (botId !== clave) { botId = clave; botEn = contestar ? inicio() + (S.fase === 'fin' ? 15000 + Math.random() * 25000 : 2500 + Math.random() * 7000) : Date.now() + 1800; return; }
+  if (Date.now() < botEn) return;
+  if (contestar) {
+    const op = () => Math.random() < .55 ? 0 : 1 + Math.floor(Math.random() * 3); let choice;
+    if (S.fase === 'tab') choice = op(); else if (S.fase === 'fin') choice = [op(), op(), op(), op(), op()];
+    else { const [, v, u] = numeros()[+S.cell.slice(1)]; choice = Math.round(u === 'año' ? v + (Math.random() - .5) * 30 : v * (.7 + Math.random() * .6)); }
+    ans[1] = { game: S.game, n: S.n, choice, ms: Math.max(0, botEn - inicio()) };
+  } else {
+    const hist = r ? [...S.hist, r] : S.hist, libres = cats().flatMap((c, i) => c[1].map((_, f) => i + '-' + f)).filter(k => !hist.some(h => h.cell === k));
+    if (!libres.length) return;
+    S = { ...S, n: S.n + 1, cell: libres[Math.floor(Math.random() * libres.length)], turn: 1, hist };
+  }
+  pinta();
+}
+
+/* ---------- pantallas ---------- */
+const col = i => `style="--c:var(--p${i})"`;
+const nom = i => esc(seats[i]?.name || 'Jugador ' + (i + 1));
+const marcador = (p, t) => `<div class="marca">${[0, 1].map(i => `<div ${col(i)} class="${t === i ? 'turno' : ''}"><span>${nom(i)}</span><b class="num">${p[i]}</b></div>`).join('')}</div>`;
+const salir = () => `${solo && S.fase !== 'fin' ? `<button class="sec" data-a="saltaRonda">Saltar a ${S.fase === 'tab' ? 'la ronda 2' : 'la final'}</button>` : ''}<button class="link" data-a="termina">${confirma ? '¿Seguro? Toca otra vez para terminarla' : 'Terminar esta partida'}</button>`;
+
+function sala(yo) {
+  const llenos = seats.every(s => s?.name);
+  const atril = i => { const s = seats[i], hay = s?.name;
+    return `<div class="atril ${hay ? '' : 'vacio'}" ${col(i)}><div class="busto"></div><div class="mesa">${hay ? `<strong>${nom(i)}</strong>` : ''}${
+      yo === i ? '<span>Eres tú</span>' : yo >= 0 ? (hay ? '<span>En su sitio</span>' : '<span>Falta por llegar</span>')
+      : hay ? `<button data-a="sienta" data-v="${i}">Soy yo</button>`
+      : `<input id="nombre${i}" class="nombre" maxlength="16" placeholder="Tu nombre" aria-label="Tu nombre" autocomplete="off" value="${esc(borrador)}"><button data-a="sienta" data-v="${i}">Sentarme</button>`}</div></div>`; };
+  const abajo = yo < 0 ? '<p class="c">Escribe tu nombre y siéntate en un atril libre. No hace falta ninguna cuenta.</p>'
+    : !llenos ? '<button class="main" data-a="invita">Enviar enlace a la otra persona</button><p class="c">Cuando se siente la otra persona podréis empezar.</p><button class="link" data-a="levanta">Levantarme del atril</button>'
+    : S?.game ? '' : `<button class="main" data-a="empieza" data-v="uno">Empezar partida</button><button class="sec" data-a="empieza" data-v="prueba">Prueba rápida, 3 minutos</button><p class="c">Tres rondas: el tablero, «¿Quién se acerca más?» y la final. Contestáis los dos a la vez. Si en el tablero acertáis los dos, puntuáis los dos y elige quien haya sido más rápido.</p><button class="link" data-a="levanta">Levantarme del atril</button>`;
+  return `<section class="set"><h1>Trivia a dos</h1><div class="atriles">${atril(0)}${atril(1)}</div></section>${abajo}<section class="solo"><h2>Jugar en solitario</h2><p>Contra la máquina, sin que cuente para la partida a dos.</p><button class="sec" data-a="practica" data-v="prueba">Práctica corta</button><button class="sec" data-a="practica" data-v="uno">Partida completa</button><p>La completa enseña las preguntas buenas, las mismas que os saldrán a dos.</p></section>`;
+}
+function tablero(hist, turno, yo) {
+  const idas = new Set(hist.map(r => r.cell)), mia = turno === yo;
+  return marcador(puntos(hist).map((x, i) => x + S.extra[i]), turno) + `<h2 class="aviso">${mia ? 'Te toca elegir' : 'Elige ' + nom(turno)}</h2><div class="${mia ? '' : 'quieto'}">${cats().map((c, i) =>
+    `<div class="fila" style="--n:${c[1].length}"><span>${esc(c[0])}</span>${c[1].map((_, f) => { const k = i + '-' + f, ida = idas.has(k), p = (f + 1) * 10;
+      return `<button class="cas ${ida ? 'ida' : ''}" ${ida || !mia ? 'disabled' : ''} data-a="elige" data-v="${k}" aria-label="${esc(c[0])}, ${p} puntos${ida ? ', ya jugada' : ''}"><span class="pts">${ida ? '' : p}</span></button>`; }).join('')}</div>`).join('')}</div>${salir()}`;
+}
+const barra = '<div class="barra"><i id="tiempo"></i></div>';
+const intro = (a, b, c) => marcador(suma(null), S.fase === 'tab' ? S.turn : -1) + `<div class="intro"><h2>${a}</h2><div class="pts">${b}</div><p>${c}</p></div>`;
+const espera = (yo, t0) => `<p class="c">Esperando a ${nom(1 - yo)}…</p>${Date.now() - t0 > (seg() + 15) * 1000 ? '<button class="sec" data-a="pasa">Seguir sin su respuesta</button>' : ''}`;
+function pregunta(yo, r) {
+  const p = preg(S.cell), mi = resp(yo), otro = resp(1 - yo), t0 = inicio();
+  if (!mi && Date.now() < t0) return intro(esc(p.cat), p.pts, 'Preparados…');
+  const ops = orden(S.cell).map(o => { const quien = r ? [0, 1].filter(i => r['c' + i] === o) : [];
+    return `<button class="op ${mi?.choice === o ? 'mia' : ''} ${r ? (o ? 'tenue' : 'bien') : ''}" ${mi ? 'disabled' : ''} data-a="responde" data-v="${o}"><span>${esc(p.q[o + 1])}</span>${quien.length ? `<span class="quien">${quien.map(i => `<i ${col(i)}>${nom(i)}</i>`).join('')}</span>` : ''}</button>`; }).join('');
+  let pie;
+  if (r) { const a = r.c0 === 0, b = r.c1 === 0, ult = S.hist.length + 1 === total(), m = [a, b][yo], s = [a, b][1 - yo];
+    pie = `<div class="res"><h2>${a && b ? '¡Habéis acertado los dos!' : m ? `¡Bien! +${p.pts} para ti` : s ? `+${p.pts} para ${nom(1 - yo)}` : 'No la ha acertado nadie'}</h2><p>${ult ? 'Era la última del tablero.' : r.sig === yo ? 'La siguiente la eliges tú.' : `La siguiente la elige ${nom(r.sig)}.`}</p></div><button class="main" data-a="vista">${ult ? 'Seguir' : 'Volver al tablero'}</button>`;
+  } else if (mi) pie = `<p class="c">${mi.choice < 0 ? 'Se te ha acabado el tiempo.' : 'Respuesta enviada.'}</p>` + espera(yo, t0);
+  else pie = `<p class="c">${otro ? nom(1 - yo) + ' ya ha contestado.' : 'Estáis contestando a la vez.'}</p>`;
+  return marcador(suma(r), S.turn) + (mi ? '' : barra) + `<section class="q"><small>${esc(p.cat)}, ${p.pts} puntos</small><h2>${esc(p.q[0])}</h2></section><div class="ops">${ops}</div>${pie}`;
+}
+const cifra = (v, u) => v === null ? 'Sin respuesta' : u === 'año' ? String(v) : v.toLocaleString('es-ES', { useGrouping: 'always' });
+function cerca(yo, r) {
+  const k = +S.cell.slice(1), qs = numeros(), [q, , u] = qs[k], mi = resp(yo), t0 = inicio();
+  if (!mi && Date.now() < t0) return intro('¿Quién se acerca más?', k + 1, `Pregunta ${k + 1} de ${qs.length}`);
+  const caja = `<section class="q"><small>¿Quién se acerca más? ${k + 1} de ${qs.length}</small><h2>${esc(q)}</h2></section>`;
+  if (r) { const [a, b] = r.p, ult = k + 1 === qs.length;
+    return marcador(suma(r), -1) + caja + `<div class="res"><p>Respuesta correcta</p><h2 class="gordo">${cifra(r.real, u)}</h2></div><div class="cifras">${[0, 1].map(i => `<div ${col(i)} class="${r.p[i] ? 'gana' : ''}"><span>${nom(i)}</span><b>${cifra(r.v[i], u)}</b><span>${r.p[i] ? `+${r.p[i]} puntos` + (r.v[i] === r.real ? ', ¡clavado!' : '') : r.v[i] === null ? '0 puntos' : 'A ' + cifra(Math.abs(r.v[i] - r.real)) + ' de distancia'}</span></div>`).join('')}</div>${a && b ? '<p class="c">Igual de cerca: puntuáis los dos.</p>' : ''}<button class="main" data-a="${ult ? 'vista' : 'sigue'}" data-v="${S.n}">${ult ? 'Seguir' : 'Siguiente pregunta'}</button>${solo ? salir() : ''}`; }
+  if (mi) return marcador(suma(null), -1) + caja + `<div class="res"><p>Has dicho</p><h2 class="gordo">${cifra(mi.choice, u)}</h2></div>` + espera(yo, t0);
+  return marcador(suma(null), -1) + barra + caja + `<div class="numero"><input id="numero" inputmode="numeric" autocomplete="off" maxlength="15" aria-label="Tu respuesta" placeholder="Tu número" value="${esc(numero)}"><span>${u === 'año' ? 'Escribe el año' : esc(u)}</span></div><button class="main" data-a="manda">Enviar respuesta</button><p class="c">${resp(1 - yo) ? nom(1 - yo) + ' ya ha contestado.' : `${PTS_CERCA} puntos para quien más se acerque y ${PTS_CLAVADO} más si lo clava.`}</p>`;
+}
+function rondaFinal(yo) {
+  const qs = finales(), mi = resp(yo), t0 = inicio();
+  if (!mi && Date.now() < t0) return intro('Final', '60', 'segundos para las cinco. ¡Preparados!');
+  if (mi) return marcador(suma(null), -1) + `<div class="intro"><h2>Has terminado la final</h2><p>Las respuestas correctas salen cuando acabéis los dos.</p></div>` + espera(yo, t0);
+  const v = misFin(); if (v[temaFin] >= 0) temaFin = libre(v, temaFin);
+  const { tema, q } = qs[temaFin];
+  return `<div class="crono"><b class="num" id="seg"></b>${barra}</div><div class="temas">${qs.map((x, i) => `<button data-a="tema" data-v="${i}" class="${i === temaFin ? 'aqui' : ''}" ${v[i] >= 0 ? 'disabled' : ''}>${esc(x.tema)}</button>`).join('')}</div><section class="q"><small>${esc(tema)}</small><h2>${esc(q[0])}</h2></section><div class="ops">${orden('f' + temaFin).map(o => `<button class="op" data-a="marcaFin" data-v="${o}"><span>${esc(q[o + 1])}</span></button>`).join('')}</div>${v.filter(x => x < 0).length > 1 ? '<button class="sec" data-a="salta">Dejarla para luego</button>' : ''}`;
+}
+function paso(r, yo) {
+  const a = S.fase === 'tab', p = suma(r), g = p[0] === p[1] ? -1 : p[0] > p[1] ? 0 : 1, nq = Math.min(CUANTOS, NUMEROS[S.set].length);
+  return `<section class="fin"><p>${g < 0 ? 'Vais empatados' : 'Va ganando ' + nom(g)}</p><h1>${a ? '¿Quién se acerca más?' : 'La final'}</h1></section>${marcador(p, g)}<p class="c">${a
+    ? `${nq} preguntas que se contestan con un número. ${PTS_CERCA} puntos para quien más se acerque y ${PTS_CLAVADO} más si lo clava.`
+    : `Cinco preguntas de cinco temas al azar y un minuto para todas. Las dos personas jugáis las mismas a la vez. Podéis dejar una para luego. Cada acierto vale ${PTS_FINAL} puntos, y acertar las cinco da ${PTS_PLENO} más.`}</p><button class="main" data-a="sigue" data-v="${S.n}">${a ? 'Empezar la ronda' : 'Empezar la final'}</button><p class="c">Empieza para los dos a la vez.</p>${salir()}`;
+}
+function final(r, yo) {
+  const p = suma(r), g = p[0] === p[1] ? -1 : p[0] > p[1] ? 0 : 1;
+  return `<section class="fin"><p>Resultado final</p><h1>${g < 0 ? '¡Empate!' : '¡Gana ' + nom(g) + '!'}</h1></section>${marcador(p, g)}<div class="cifras">${[0, 1].map(i => `<div ${col(i)}><span>${nom(i)} en la final</span><b>${r.ok[i]} de 5</b><span>+${r.p[i]} puntos</span></div>`).join('')}</div><button class="main" data-a="empieza" data-v="${S.set}">Jugar otra vez</button><button class="sec" data-a="termina">${confirma ? 'Toca otra vez para salir' : 'Volver a los atriles'}</button><h2 class="aviso">Respuestas de la final</h2>${finales().map((x, k) => `<section class="q"><small>${esc(x.tema)}</small><p>${esc(x.q[0])}</p><strong>${esc(x.q[1])}</strong><div class="quien">${[0, 1].map(i => `<i ${col(i)}>${nom(i)}: ${r.v[i][k] === 0 ? 'bien' : r.v[i][k] > 0 ? 'mal' : 'sin contestar'}</i>`).join('')}</div></section>`).join('')}`;
+}
+
+function pinta() {
+  if (!listo.s || !listo.p || !listo.a) return;
+  const yo = mio(); let html, pant;
+  if (S?.game && (!TABLEROS[S.set] || !S.extra)) S = null;
+  if (yo < 0 || !S?.game) { html = sala(yo); pant = 'sala'; }
+  else {
+    const r = resultado(), id = S.game + S.n, tab = S.fase === 'tab';
+    if (r && sonado !== id) { sonado = id; (tab ? r['c' + yo] === 0 : r.p[yo] > 0) ? tono([659, 784, 1047]) : tono([220, 165], .2); }
+    if (S.fase === 'fin') { html = r ? final(r, yo) : rondaFinal(yo); pant = (r ? 'gana' : 'final') + id; }
+    else if (S.cell && !(r && visto === id)) { html = tab ? pregunta(yo, r) : cerca(yo, r); pant = (r ? 'res' : 'preg') + id; }
+    else if (!tab || S.hist.length + (r ? 1 : 0) === total()) { html = paso(r, yo); pant = 'paso' + id; }
+    else { html = tablero(r ? [...S.hist, r] : S.hist, r ? r.sig : S.turn, yo); pant = 'tab' + id; }
+  }
+  if (html === ultimo) return;
+  const foco = document.activeElement?.id, pos = document.activeElement?.selectionStart, nueva = app.dataset.p !== pant;
+  app.innerHTML = ultimo = html; app.dataset.p = pant;
+  if (foco?.startsWith('n')) { const e = $('#' + foco); if (e) { e.focus(); e.setSelectionRange(pos, pos); } }
+  if (nueva) scrollTo(0, 0);
+  reloj();
+}
+function reloj() {
+  const yo = mio(); if (yo < 0 || !S?.cell || resultado()) return;
+  const queda = seg() * 1000 - (Date.now() - inicio());
+  const b = $('#tiempo'); if (b) b.style.width = Math.max(0, Math.min(100, queda / seg() / 10)) + '%';
+  const c = $('#seg'); if (c) c.textContent = Math.max(0, Math.ceil(queda / 1000));
+  if (queda <= 0 && !resp(yo) && !ocupado) responde(S.fase === 'num' ? leeNum() : S.fase === 'fin' ? misFin() : -1);
+}
+const acc = { sienta: v => sienta(+v), levanta, empieza, termina, elige, responde: v => responde(+v), pasa, practica, saltaRonda, sigue, manda, marcaFin: o => marcaFin(+o), tema: v => { temaFin = +v; pinta(); }, salta: () => { temaFin = libre(misFin(), temaFin); pinta(); }, invita: (v, b) => window.invitar(b), vista: () => { visto = S.game + S.n; pinta(); } };
+app.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (!b || b.disabled) return; if (b.dataset.a !== 'termina') confirma = false; acc[b.dataset.a](b.dataset.v, b); });
+app.addEventListener('input', e => { if (e.target.id === 'numero') { numero = e.target.value; ultimo = ''; } if (e.target.matches('.nombre')) { borrador = e.target.value; guarda('nombre', borrador); ultimo = ''; } });
+app.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'numero') manda(); if (e.key === 'Enter' && e.target.matches('.nombre')) sienta(+e.target.id.slice(6)); });
+
+(async () => {
+  const lento = setTimeout(() => aviso('Está tardando en conectar. Comprueba la conexión; sigo intentándolo.'), 12000);
+  db = await window.claude?.use?.('db');
+  if (!db) { clearTimeout(lento); app.innerHTML = '<p class="c">No se puede conectar con la partida. Abre este enlace con tu sesión de Claude iniciada.</p>'; return; }
+  const mal = () => aviso('Se ha perdido la conexión con la partida. Recarga la página para volver a entrar.');
+  const oye = (ref, k, f) => ref.onSnapshot(s => { if (s.metadata.fromCache && !listo[k]) return; if (!listo[k]) { listo[k] = 1; if (listo.s && listo.p && listo.a) { clearTimeout(lento); aviso(''); } } f(s); pinta(); }, mal);
+  const dos = s => [0, 1].map(i => s.docs.find(d => d.id === String(i))?.data() || null);
+  oye(db.doc('game/state'), 's', s => { real.S = s.exists ? s.data() : null; vuelca(); });
+  oye(db.collection('seats'), 'p', s => { real.seats = dos(s); vuelca(); });
+  oye(db.collection('answers'), 'a', s => { real.ans = dos(s); vuelca(); });
+  setInterval(() => { maquina(); if (S?.cell && mio() >= 0 && !resultado()) { pinta(); reloj(); } }, 200);
+})();
+}
