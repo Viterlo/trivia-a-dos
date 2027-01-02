@@ -57,16 +57,44 @@ async function escribe(ruta, datos) {
 
 /* ---------- reglas ---------- */
 const mio = () => solo ? 0 : seats.findIndex(s => s && s.dev === DEV);
-const cats = () => TABLEROS[S.set].cats;
+/* Banco de preguntas y sorteo. Quien empieza la partida sortea las preguntas y las deja en S.sel, para que sean
+   las mismas en los dos móviles; S.usadas guarda las que ya han salido y pasa de una partida a la siguiente. */
+const bloques = t => t.trim().split(/^== /m).filter(Boolean).map(b => { const [tema, ...l] = b.trim().split('\n'); return { tema, l }; });
+const TEMAS = bloques(BANCO).map(({ tema, l }) => { const niv = []; l.forEach(x => x[0] === '#' ? niv.push([]) : niv.at(-1).push(x.split('|'))); return { tema, niv }; });
+const NUMS = BANCO_NUM.trim().split('\n').map(x => { const [q, v, u] = x.split('|'); return [q, +v, u]; });
+const FINALES = bloques(BANCO_FIN).map(({ tema, l }) => ({ tema, qs: l.map(x => x.split('|')) }));
+// Las de la primera versión del juego ya las habían visto
+const VISTAS = [...[0, 1, 2, 3, 4, 5].flatMap(t => [0, 1, 2, 3, 4].map(f => `t${t}.${f}.0`)), ...Array.from({ length: 20 }, (_, i) => 'n' + i), ...FINALES.flatMap((_, t) => [0, 1, 2].map(i => `f${t}.${i}`))];
+const alAzar = l => l.map(x => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+function sorteo(antes) {
+  const us = new Set(antes);
+  // Saca k de un grupo sin repetir; cuando ya no quedan, olvida las usadas de ese grupo y vuelve a empezar
+  const saca = (pre, total, k) => {
+    const ids = alAzar(Array.from({ length: total }, (_, i) => i)), libres = ids.filter(i => !us.has(pre + i)), sale = libres.slice(0, k);
+    if (sale.length < k) { ids.forEach(i => us.delete(pre + i)); sale.push(...ids.filter(i => !sale.includes(i)).slice(0, k - sale.length)); }
+    sale.forEach(i => us.add(pre + i)); return sale;
+  };
+  // Van antes los temas con más preguntas sin usar, con algo de azar para que se mezclen
+  const temas = (n, libres, k) => Array.from({ length: n }, (_, i) => [libres(i) + Math.random() * 1.6, i]).sort((a, b) => b[0] - a[0]).slice(0, k).map(x => x[1]);
+  const libreT = t => TEMAS[t].niv.reduce((s, l, f) => s + l.filter((_, i) => !us.has(`t${t}.${f}.${i}`)).length / l.length, 0);
+  const libreF = t => FINALES[t].qs.filter((_, i) => !us.has(`f${t}.${i}`)).length;
+  const tab = temas(TEMAS.length, libreT, 6).map(t => [t, TEMAS[t].niv.map((l, f) => saca(`t${t}.${f}.`, l.length, 1)[0])]);
+  const num = saca('n', NUMS.length, CUANTOS);
+  const fin = temas(FINALES.length, libreF, 5).map(t => [t, saca(`f${t}.`, FINALES[t].qs.length, 1)[0]]);
+  return { sel: { tab, num, fin }, usadas: [...us] };
+}
+const usadas = () => S?.usadas || real.S?.usadas || VISTAS;
+const cats = () => S.sel ? S.sel.tab.map(([t, qs]) => [TEMAS[t].tema, qs.map((i, f) => TEMAS[t].niv[f][i])]) : PRUEBA.cats;
 const seg = () => SEGS[S.fase];
 function azar(semilla) {
   let h = 2166136261; for (const c of semilla) h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0;
   return n => { h = Math.imul(h ^ (h >>> 13), 1540483477) >>> 0; h = (h ^ (h >>> 15)) >>> 0; return h % n; };
 }
 const baraja = (l, az) => { l = [...l]; for (let i = l.length - 1; i > 0; i--) { const j = az(i + 1); [l[i], l[j]] = [l[j], l[i]]; } return l; };
-// Sorteos iguales en los dos móviles, porque salen del código de la partida
-const numeros = () => baraja(NUMEROS[S.set], azar(S.game + 'num')).slice(0, CUANTOS);
-const finales = () => { const az = azar(S.game + 'fin'); return baraja(FINAL[S.set], az).slice(0, 5).map(([t, qs]) => ({ tema: t, q: qs[az(qs.length)] })); };
+// Si los dos móviles tuvieran versiones distintas del banco, una pregunta podría no existir
+const valida = s => { try { return s.tab.every(([t, q]) => q.every((i, f) => TEMAS[t].niv[f][i])) && s.num.every(i => NUMS[i]) && s.fin.every(([t, i]) => FINALES[t].qs[i]); } catch { return false; } };
+const numeros = () => S.sel ? S.sel.num.map(i => NUMS[i]) : PRUEBA.num;
+const finales = () => S.sel ? S.sel.fin.map(([t, i]) => ({ tema: FINALES[t].tema, q: FINALES[t].qs[i] })) : PRUEBA.fin;
 const preg = cell => { const [c, f] = cell.split('-').map(Number), cat = cats()[c]; return { cat: cat[0], pts: (f + 1) * 10, q: cat[1][f] }; };
 // Mismo orden de opciones en los dos móviles
 const orden = clave => baraja([0, 1, 2, 3], azar(S.game + clave));
@@ -97,8 +125,8 @@ const sienta = una(async i => {
   await escribe('seats/' + i, { name: nombre, dev: DEV });
 });
 const levanta = una(async () => { const i = mio(); if (i >= 0) await escribe('seats/' + i, { name: '', dev: '' }); });
-const empieza = una(async set => { tono([523, 659, 784]); await escribe('game/state', { game: rid(), set, fase: 'tab', n: 0, cell: '', turn: Math.random() < .5 ? 0 : 1, hist: [], extra: [0, 0] }); });
-const termina = una(async () => { if (!confirma) { confirma = true; return; } confirma = false; if (solo) { solo = false; vuelca(); return; } await escribe('game/state', { game: '', set: '', fase: 'tab', n: 0, cell: '', turn: 0, hist: [], extra: [0, 0] }); });
+const empieza = una(async set => { tono([523, 659, 784]); const u = usadas(), s = set === 'uno' ? sorteo(u) : { usadas: u }; await escribe('game/state', { ...s, game: rid(), set, fase: 'tab', n: 0, cell: '', turn: Math.random() < .5 ? 0 : 1, hist: [], extra: [0, 0] }); });
+const termina = una(async () => { if (!confirma) { confirma = true; return; } confirma = false; if (solo) { solo = false; vuelca(); return; } await escribe('game/state', { usadas: usadas(), game: '', set: '', fase: 'tab', n: 0, cell: '', turn: 0, hist: [], extra: [0, 0] }); });
 const elige = una(async cell => {
   const r = resultado(), hist = r ? [...S.hist, r] : S.hist, turno = r ? r.sig : S.turn;
   if (S.fase !== 'tab' || (S.cell && !r) || turno !== mio() || hist.some(x => x.cell === cell)) return;
@@ -178,7 +206,7 @@ function sala(yo) {
   const abajo = yo < 0 ? '<p class="c">Escribe tu nombre y siéntate en un atril libre. No hace falta ninguna cuenta.</p>'
     : !llenos ? '<button class="main" data-a="invita">Enviar enlace a la otra persona</button><p class="c">Esperando a que la otra persona abra el enlace y se siente en el otro atril. Entonces os saldrá a los dos el botón de empezar.</p><button class="link" data-a="levanta">Levantarme del atril</button>'
     : S?.game ? '' : `<button class="main" data-a="empieza" data-v="uno">Empezar la partida a dos</button><button class="sec" data-a="empieza" data-v="prueba">Prueba rápida a dos, 3 minutos</button><p class="c">Con que pulse uno de los dos, empieza en los dos móviles con las mismas preguntas. Tres rondas: el tablero, «¿Quién se acerca más?» y la final. Contestáis los dos a la vez. Si en el tablero acertáis los dos, puntuáis los dos y elige quien haya sido más rápido.</p><button class="link" data-a="levanta">Levantarme del atril</button>`;
-  return `<section class="set"><h1>Trivia a dos</h1><div class="atriles">${atril(0)}${atril(1)}</div></section>${abajo}<p class="c" id="red"></p>${yo >= 0 ? '' : `<details class="solo"><summary>Practicar yo solo, sin la otra persona</summary><p>Contra la máquina. No es la partida a dos.</p><button class="sec" data-a="practica" data-v="prueba">Práctica corta</button><button class="sec" data-a="practica" data-v="uno">Partida completa</button><p>La completa enseña las preguntas buenas, las mismas que os saldrán a dos.</p></details>`}`;
+  return `<section class="set"><h1>Trivia a dos</h1><div class="atriles">${atril(0)}${atril(1)}</div></section>${abajo}<p class="c" id="red"></p>${yo >= 0 ? '' : `<details class="solo"><summary>Practicar yo solo, sin la otra persona</summary><p>Contra la máquina. No es la partida a dos.</p><button class="sec" data-a="practica" data-v="prueba">Práctica corta</button><button class="sec" data-a="practica" data-v="uno">Partida completa</button><p>La completa usa el mismo banco de preguntas que la partida a dos.</p></details>`}`;
 }
 function tablero(hist, turno, yo) {
   const idas = new Set(hist.map(r => r.cell)), mia = turno === yo;
@@ -220,7 +248,7 @@ function rondaFinal(yo) {
   return `<div class="crono"><b class="num" id="seg"></b>${barra}</div><div class="temas">${qs.map((x, i) => `<button data-a="tema" data-v="${i}" class="${i === temaFin ? 'aqui' : ''}" ${v[i] >= 0 ? 'disabled' : ''}>${esc(x.tema)}</button>`).join('')}</div><section class="q"><small>${esc(tema)}</small><h2>${esc(q[0])}</h2></section><div class="ops">${orden('f' + temaFin).map(o => `<button class="op" data-a="marcaFin" data-v="${o}"><span>${esc(q[o + 1])}</span></button>`).join('')}</div>${v.filter(x => x < 0).length > 1 ? '<button class="sec" data-a="salta">Dejarla para luego</button>' : ''}`;
 }
 function paso(r, yo) {
-  const a = S.fase === 'tab', p = suma(r), g = p[0] === p[1] ? -1 : p[0] > p[1] ? 0 : 1, nq = Math.min(CUANTOS, NUMEROS[S.set].length);
+  const a = S.fase === 'tab', p = suma(r), g = p[0] === p[1] ? -1 : p[0] > p[1] ? 0 : 1, nq = numeros().length;
   return `<section class="fin"><p>${g < 0 ? 'Vais empatados' : 'Va ganando ' + nom(g)}</p><h1>${a ? '¿Quién se acerca más?' : 'La final'}</h1></section>${marcador(p, g)}<p class="c">${a
     ? `${nq} preguntas que se contestan con un número. ${PTS_CERCA} puntos para quien más se acerque y ${PTS_CLAVADO} más si lo clava.`
     : `Cinco preguntas de cinco temas al azar y un minuto para todas. Las dos personas jugáis las mismas a la vez. Podéis dejar una para luego. Cada acierto vale ${PTS_FINAL} puntos, y acertar las cinco da ${PTS_PLENO} más.`}</p><button class="main" data-a="sigue" data-v="${S.n}">${a ? 'Empezar la ronda' : 'Empezar la final'}</button><p class="c">Empieza para los dos a la vez.</p>${salir()}`;
@@ -233,7 +261,7 @@ function final(r, yo) {
 function pinta() {
   if (!listo.s || !listo.p || !listo.a) return;
   const yo = mio(); let html, pant;
-  if (S?.game && (!TABLEROS[S.set] || !S.extra)) S = null;
+  if (S?.game && (!S.extra || (S.set !== 'prueba' && !valida(S.sel)))) S = null;
   if (yo < 0 || !S?.game) { html = sala(yo); pant = 'sala'; }
   else {
     const r = resultado(), id = S.game + S.n, tab = S.fase === 'tab';
